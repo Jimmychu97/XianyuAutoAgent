@@ -86,6 +86,28 @@ COOKIES_STR自行在闲鱼网页端获取cookies(网页端F12打开控制台，�
 python main.py
 ```
 
+Windows 本地运行时，首次启动且未配置 `COOKIES_STR` 会打开 Edge 或 Chrome，使用手机闲鱼扫码登录后自动获取并保存登录凭证。已有登录凭证失效时，也可运行 `python browser_login.py` 重新扫码，再启动主程序。其他系统可使用手动 Cookie 登录，或自行安装 Playwright 并准备浏览器。
+
+### Web 管理后台（本地）
+
+后台使用 [vue-element-plus-admin](https://github.com/kailong321200875/vue-element-plus-admin) mini 模板，通过 Python 服务读取真实运行数据。首次使用前构建前端：
+
+```powershell
+cd admin-ui
+pnpm install
+pnpm run build:pro
+cd ..
+python main.py
+```
+
+浏览器打开 `http://127.0.0.1:8765`。首次启动时设置 `admin` 管理员密码（也可以通过 `XIANYU_ADMIN_INITIAL_PASSWORD` 环境变量提供初始密码）。服务只监听本机地址，登录会话使用 HttpOnly Cookie，密码使用带盐哈希保存。
+
+后台支持租户、用户及权限组管理。超级管理员可以跨租户管理账号，租户内用户按照权限组访问所属租户的账号。账号各自运行独立服务，在 `data/accounts/<账号ID>/` 下保存聊天数据库、模型密钥、Cookie 与提示词。原单账号配置和聊天数据库会在第一次迁移时复制到默认账号。不同账号可配置独立的固定 HTTP CONNECT 或 SOCKS5 代理，闲鱼 HTTP 接口、WebSocket 消息连接和扫码浏览器使用该账号的网络配置；代理连接失败时不会自动切换其他出口。需要重新验证时通过账号管理操作。
+
+可查看连接状态、管理会话人工接管、同步商品和设置议价规则、修改模型配置与提示词、查看运行日志。API 不返回模型密钥、闲鱼 Cookie 或代理密码明文。修改后端代码需重启主程序，修改前端需重新构建。
+
+商品管理支持「同步全部已发布商品」，按当前选中闲鱼账号读取发布列表并自动分页，保留原有聊天缓存和回复规则。列表同步获取商品基础信息；输入商品 ID、完整闲鱼商品链接或点击单个商品的「同步详情」可补齐库存、描述与规格。遇到闲鱼要求人工验证时会停止同步，并保留已获取的数据。
+
 ### 自定义提示词
 
 可以通过编辑 `prompts` 目录下的文件来自定义各个专家的提示词：

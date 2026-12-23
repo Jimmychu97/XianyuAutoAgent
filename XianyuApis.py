@@ -2,6 +2,7 @@ import time
 import os
 import re
 import sys
+import json
 
 import requests
 from loguru import logger
@@ -10,8 +11,14 @@ from utils.xianyu_utils import generate_sign
 
 class XianyuApis:
     def __init__(self):
+        self.interactive_login = True
+        self.item_lookup_blocked_until = 0
         self.url = 'https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/'
         self.session = requests.Session()
+        proxy = os.getenv("XIANYU_PROXY_URL", "").strip()
+        if proxy:
+            self.session.trust_env = False
+            self.session.proxies.update({"http": proxy, "https": proxy})
         self.session.headers.update({
             'accept': 'application/json',
             'accept-language': 'zh-CN,zh;q=0.9',
@@ -119,7 +126,7 @@ class XianyuApis:
                 'deviceId': self.session.cookies.get('cna', '')
             }
             
-            response = self.session.post(url, params=params, data=data)
+            response = self.session.post(url, params=params, data=data, timeout=15)
             res_json = response.json()
             
             if res_json.get('content', {}).get('success'):
@@ -137,15 +144,17 @@ class XianyuApis:
             time.sleep(0.5)
             return self.hasLogin(retry_count + 1)
 
-    def get_token(self, device_id, retry_count=0):
+    def get_token(self, device_id, retry_count=0, relogin_attempted=False):
         if retry_count >= 2:  # 最多重试3次
             logger.warning("获取token失败，尝试重新登陆")
             # 尝试通过hasLogin重新登录
-            if self.hasLogin():
+            if not relogin_attempted and self.hasLogin():
                 logger.info("重新登录成功，重新尝试获取token")
-                return self.get_token(device_id, 0)  # 重置重试次数
+                return self.get_token(device_id, 0, True)  # 重置重试次数
             else:
                 logger.error("重新登录失败，Cookie已失效")
+                if not self.interactive_login:
+                    return {"error": "Cookie 已失效，请在管理后台重新扫码登录"}
                 logger.error("🔴 程序即将退出，请更新.env文件中的COOKIES_STR后重新启动")
                 sys.exit(1)  # 直接退出程序
 
@@ -192,7 +201,7 @@ class XianyuApis:
         params['sign'] = sign
         
         try:
-            response = self.session.post('https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/', headers=headers, params=params, data=data)
+            response = self.session.post('https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/', headers=headers, params=params, data=data, timeout=15)
             res_json = response.json()
             
             if isinstance(res_json, dict):
@@ -202,6 +211,8 @@ class XianyuApis:
                     # 检测风控/限流错误
                     error_msg = str(ret_value)
                     if 'RGV587_ERROR' in error_msg or '被挤爆啦' in error_msg:
+                        if not self.interactive_login:
+                            return {"error": "闲鱼需要人工验证，请在管理后台重新扫码登录"}
                         logger.error(f"❌ 触发风控: {ret_value}")
                         logger.error("🔴 系统目前无法自动解决，请进入闲鱼网页版-点击消息-过滑块-复制最新的Cookie")
                         
@@ -241,21 +252,23 @@ class XianyuApis:
                         logger.debug("检测到Set-Cookie，更新cookie")  # 降级为DEBUG并简化
                         self.clear_duplicate_cookies()
                     time.sleep(0.5)
-                    return self.get_token(device_id, retry_count + 1)
+                    return self.get_token(device_id, retry_count + 1, relogin_attempted)
                 else:
                     logger.info("Token获取成功")
                     return res_json
             else:
                 logger.error(f"Token API返回格式异常: {res_json}")
-                return self.get_token(device_id, retry_count + 1)
+                return self.get_token(device_id, retry_count + 1, relogin_attempted)
                 
         except Exception as e:
             logger.error(f"Token API请求异常: {str(e)}")
             time.sleep(0.5)
-            return self.get_token(device_id, retry_count + 1)
+            return self.get_token(device_id, retry_count + 1, relogin_attempted)
 
     def get_item_info(self, item_id, retry_count=0):
         """获取商品信息，自动处理token失效的情况"""
+        if time.monotonic() < self.item_lookup_blocked_until:
+            return {"error": "商品详情接口暂不可用，请稍后重试或完成闲鱼人工验证", "needs_verification": True}
         if retry_count >= 3:  # 最多重试3次
             logger.error("获取商品信息失败，重试次数过多")
             return {"error": "获取商品信息失败，重试次数过多"}
@@ -290,7 +303,8 @@ class XianyuApis:
             response = self.session.post(
                 'https://h5api.m.goofish.com/h5/mtop.taobao.idle.pc.detail/1.0/', 
                 params=params, 
-                data=data
+                data=data,
+                timeout=15
             )
             
             res_json = response.json()
@@ -300,6 +314,10 @@ class XianyuApis:
                 # 检查ret是否包含成功信息
                 if not any('SUCCESS::调用成功' in ret for ret in ret_value):
                     logger.warning(f"商品信息API调用失败，错误信息: {ret_value}")
+                    if any(code in str(ret_value) for code in ("FAIL_SYS_USER_VALIDATE", "RGV587_ERROR", "被挤爆啦")):
+                        self.item_lookup_blocked_until = time.monotonic() + 300
+                        logger.warning("商品详情需要人工验证，暂停请求 5 分钟；客服继续处理消息")
+                        return {"error": "商品详情需要人工验证", "needs_verification": True}
                     # 处理响应中的Set-Cookie
                     if 'Set-Cookie' in response.headers:
                         logger.debug("检测到Set-Cookie，更新cookie")
@@ -317,3 +335,39 @@ class XianyuApis:
             logger.error(f"商品信息API请求异常: {str(e)}")
             time.sleep(0.5)
             return self.get_item_info(item_id, retry_count + 1)
+
+    def get_user_items_page(self, user_id, page_number=1, group=None, cursor=None):
+        """Read one page of the authenticated seller's published products."""
+        if time.monotonic() < self.item_lookup_blocked_until:
+            return {"error": "闲鱼商品接口暂不可用，请稍后重试或完成闲鱼人工验证", "needs_verification": True}
+        api = "mtop.idle.web.xyh.item.list"
+        payload = {"userId": str(user_id), "pageNumber": page_number, "pageSize": 20}
+        if page_number == 1:
+            payload["needGroupInfo"] = True
+        if group:
+            payload.update({key: group[key] for key in ("groupName", "groupId", "defaultGroup") if key in group})
+        if cursor:
+            payload.update(cursor)
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        timestamp = str(int(time.time() * 1000))
+        token = self.session.cookies.get("_m_h5_tk", "").split("_")[0]
+        params = {"jsv": "2.7.2", "appKey": "34839810", "t": timestamp,
+                  "sign": generate_sign(timestamp, token, data), "v": "1.0", "type": "originaljson",
+                  "accountSite": "xianyu", "dataType": "json", "timeout": "20000", "api": api,
+                  "sessionOption": "AutoLoginOnly", "spm_cnt": "a21ybx.personal.0.0"}
+        try:
+            response = self.session.post(f"https://h5api.m.goofish.com/h5/{api}/1.0/", params=params, data={"data": data}, timeout=15)
+            response.raise_for_status()
+            result = response.json()
+            ret = result.get("ret", [])
+            if any(str(code).startswith("SUCCESS") for code in ret) and isinstance(result.get("data"), dict):
+                return result["data"]
+            if any(code in str(ret) for code in ("FAIL_SYS_USER_VALIDATE", "RGV587_ERROR", "被挤爆啦")):
+                self.item_lookup_blocked_until = time.monotonic() + 300
+                logger.warning("商品列表接口需要人工验证，已暂停同步")
+                return {"error": "闲鱼要求人工验证，请重新登录确认后重试", "needs_verification": True}
+            logger.warning(f"商品列表读取失败：{ret}")
+            return {"error": "闲鱼商品列表读取失败，请检查登录状态"}
+        except (requests.RequestException, ValueError, AttributeError) as error:
+            logger.warning(f"商品列表请求失败：{type(error).__name__}")
+            return {"error": "商品列表请求失败，请稍后重试"}

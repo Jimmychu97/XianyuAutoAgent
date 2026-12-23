@@ -1,0 +1,17 @@
+<script setup lang="ts">
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { api, notifyError, usePolling, type AdminUser, type Role, type Tenant } from '@/api/xianyu'
+import { useSessionStore } from '@/store/modules/session'
+import './common.css'
+const session=useSessionStore()
+const {data,loading,error,refresh}=usePolling<AdminUser[]>('/admin/users',0)
+const roles=ref<Role[]>([]), tenants=ref<Tenant[]>([])
+const dialog=ref(false), saving=ref(false)
+const form=reactive({id:'',username:'',password:'',tenant_id:'',role_id:'',enabled:true})
+async function options(){try{roles.value=(await api<{roles:Role[]}>('/admin/roles')).roles.filter(r=>r.scope==='tenant');tenants.value=await api<Tenant[]>('/admin/tenants')}catch(e){notifyError(e)}}
+function edit(row?:AdminUser){Object.assign(form,{id:row?.id||'',username:row?.username||'',password:'',tenant_id:row?.tenant_id||session.principal?.tenant_id||tenants.value[0]?.id||'',role_id:row?.role_id||roles.value[0]?.id||'',enabled:row?.enabled??true});dialog.value=true}
+async function save(){saving.value=true;try{await api('/admin/users',{...form,id:form.id||undefined});dialog.value=false;await refresh();ElMessage.success('用户已保存')}catch(e){notifyError(e)}finally{saving.value=false}}
+onMounted(options)
+</script>
+<template><main class="admin-page"><div class="page-heading"><div><h1>用户管理</h1><p>创建登录用户，并通过所属租户与权限组控制访问范围</p></div><div><el-button :loading="loading" @click="refresh">刷新列表</el-button><el-button type="primary" @click="edit()">新增用户</el-button></div></div><el-alert v-if="error" :title="error" type="error" class="panel" :closable="false"/><el-card shadow="never" class="panel"><el-table :data="data||[]"><el-table-column prop="username" label="用户名" min-width="150"/><el-table-column label="所属租户" min-width="150"><template #default="{row}">{{row.tenant||'全局'}}</template></el-table-column><el-table-column prop="role" label="权限组" min-width="150"/><el-table-column label="状态" width="100"><template #default="{row}"><el-tag :type="row.enabled?'success':'info'">{{row.enabled?'启用':'停用'}}</el-tag></template></el-table-column><el-table-column label="操作" width="100"><template #default="{row}"><el-button v-if="row.id!=='admin'" link type="primary" @click="edit(row)">编辑</el-button><span v-else class="muted">内置账号</span></template></el-table-column></el-table></el-card><el-dialog v-model="dialog" :title="form.id?'编辑用户':'新增用户'" width="480px"><el-form label-position="top"><el-form-item label="用户名"><el-input v-model="form.username" autocomplete="off"/></el-form-item><el-form-item label="登录密码"><el-input v-model="form.password" type="password" show-password :placeholder="form.id?'留空保留原密码':'请输入密码'" autocomplete="new-password"/></el-form-item><el-form-item label="租户"><el-select v-model="form.tenant_id" style="width:100%" :disabled="!session.principal?.global"><el-option v-for="t in tenants" :key="t.id" :label="t.name" :value="t.id"/></el-select></el-form-item><el-form-item label="权限组"><el-select v-model="form.role_id" style="width:100%"><el-option v-for="r in roles" :key="r.id" :label="r.name" :value="r.id"/></el-select></el-form-item><el-form-item label="启用登录"><el-switch v-model="form.enabled"/></el-form-item></el-form><template #footer><el-button @click="dialog=false">取消</el-button><el-button :loading="saving" type="primary" @click="save">保存</el-button></template></el-dialog></main></template>

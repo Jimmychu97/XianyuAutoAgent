@@ -35,6 +35,7 @@ logs/
 *.log
 
 # 数据库文件
+data/
 *.db
 *.sqlite3
 *.sqlite
@@ -51,4 +52,4 @@ htmlcov/
 .tox/
 .nox/
 .hypothesis/
-.coverage.* 
+.coverage.*

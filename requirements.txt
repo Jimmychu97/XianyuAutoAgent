@@ -3,3 +3,6 @@ websockets==13.1
 loguru==0.7.3
 python-dotenv==1.0.1
 requests==2.32.3
+python-socks[asyncio]==2.7.2
+PySocks==1.7.1
+playwright==1.56.0; platform_system == "Windows" and python_version >= "3.9"

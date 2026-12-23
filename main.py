@@ -9,6 +9,8 @@ from dotenv import load_dotenv, set_key
 from XianyuApis import XianyuApis
 import sys
 import random
+import re
+from urllib.parse import urlsplit
 
 
 from utils.xianyu_utils import generate_mid, generate_uuid, trans_cookies, generate_device_id, decrypt
@@ -17,15 +19,18 @@ from context_manager import ChatContextManager
 
 
 class XianyuLive:
-    def __init__(self, cookies_str):
+    def __init__(self, cookies_str, reply_bot=None):
         self.xianyu = XianyuApis()
         self.base_url = 'wss://wss-goofish.dingtalk.com/'
+        self.proxy_url = os.getenv("XIANYU_PROXY_URL", "").strip()
         self.cookies_str = cookies_str
         self.cookies = trans_cookies(cookies_str)
         self.xianyu.session.cookies.update(self.cookies)  # 直接使用 session.cookies.update
         self.myid = self.cookies['unb']
         self.device_id = generate_device_id(self.myid)
         self.context_manager = ChatContextManager()
+        self.bot = reply_bot or XianyuReplyBot()
+        self.automation_enabled = os.getenv("AUTO_REPLY_ENABLED", "True").lower() == "true"
         
         # 心跳相关配置
         self.heartbeat_interval = int(os.getenv("HEARTBEAT_INTERVAL", "15"))  # 心跳间隔，默认15秒
@@ -340,14 +345,18 @@ class XianyuLive:
                 price_display = f"¥{min_price} - ¥{max_price}" # 价格区间
         else:
             # 如果没有SKU价格，回退使用商品主价格
-            main_price = round(float(item_info.get('soldPrice', 0)), 2)
-            price_display = f"¥{main_price}"
+            try:
+                main_price = round(float(item_info.get('soldPrice')), 2)
+                price_display = f"¥{main_price}"
+            except (ValueError, TypeError):
+                price_display = "暂未获取"
 
         summary = {
             "title": item_info.get('title', ''),
             "desc": item_info.get('desc', ''),
             "price_range": price_display,
-            "total_stock": item_info.get('quantity', 0),
+            "total_stock": item_info.get('quantity'),
+            "detail_complete": item_info.get('_detail_complete', True),
             "sku_details": clean_skus
         }
 
@@ -488,50 +497,52 @@ class XianyuLive:
             if self.is_system_message(message):
                 logger.debug("系统消息，跳过处理")
                 return
+            item_settings = self.context_manager.get_item_settings(item_id)
+            if not self.automation_enabled or not item_settings["auto_reply"]:
+                self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
+                logger.info(f"会话 {chat_id} 自动回复已暂停")
+                return
+            context = self.context_manager.get_context_by_chat(chat_id)
+            self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
             # 从数据库中获取商品信息，如果不存在则从API获取并保存
             item_info = self.context_manager.get_item_info(item_id)
-            if not item_info:
+            if not item_info or not item_info.get("_detail_complete", True):
                 logger.info(f"从API获取商品信息: {item_id}")
                 api_result = self.xianyu.get_item_info(item_id)
-                if 'data' in api_result and 'itemDO' in api_result['data']:
-                    item_info = api_result['data']['itemDO']
+                detail = (api_result.get('data') or {}).get('itemDO')
+                if detail:
                     # 保存商品信息到数据库
-                    self.context_manager.save_item_info(item_id, item_info)
+                    self.context_manager.save_item_info(item_id, detail)
+                    item_info = {**(item_info or {}), **detail, "_detail_complete": True}
                 else:
-                    logger.warning(f"获取商品信息失败: {api_result}")
-                    return
+                    logger.warning(f"获取商品信息失败，将使用降级回复: {api_result.get('error', '商品详情不可用')}")
             else:
                 logger.info(f"从数据库获取商品信息: {item_id}")
                 
-            item_description=f"当前商品的信息如下：{self.build_item_description(item_info)}"
-            
-            # 获取完整的对话上下文
-            context = self.context_manager.get_context_by_chat(chat_id)
-            # 生成回复
-            bot_reply = bot.generate_reply(
-                send_message,
-                item_description,
-                context=context
-            )
+            min_price = item_settings["min_price"]
+            bot = self.bot
+            loop = asyncio.get_running_loop()
+            if item_info:
+                item_description = f"当前商品的信息如下：{self.build_item_description(item_info)}"
+                if not item_info.get("_detail_complete", True):
+                    item_description += "\n仅有商品列表的已知信息。详情、库存、规格等未提供的内容必须请买家等待确认，不得自行推测或承诺。"
+                if min_price is not None:
+                    item_description += f"\n卖家设定的最低成交价格为 {min_price:.2f} 元，不得报出或承诺低于此价格的成交价。"
+                bot_reply = await loop.run_in_executor(None, bot.generate_reply, send_message, item_description, context)
+            else:
+                bot_reply = await loop.run_in_executor(None, bot.generate_reply_without_item, send_message, context)
+            if bot.last_intent == "price" and min_price is not None and bot_reply != "-":
+                offers = re.findall(r"(?:[¥￥]\s*)?(\d+(?:\.\d+)?)(?:\s*(?:元|块钱|块))?", bot_reply)
+                if any(float(offer) < min_price for offer in offers):
+                    bot_reply = "这个价格已经很优惠了，暂时无法再降。"
+
+            if not self.automation_enabled or self.is_manual_mode(chat_id) or not self.context_manager.get_item_settings(item_id)["auto_reply"]:
+                return
             
             # 检查是否需要回复
             if bot_reply == "-":
                 logger.info(f"[无需回复] 用户 {send_user_name} 的消息被识别为无需回复类型")
                 return
-            
-            # 添加用户消息到上下文
-            self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
-            
-            # 检查是否为价格意图，如果是则增加议价次数
-            if bot.last_intent == "price":
-                self.context_manager.increment_bargain_count_by_chat(chat_id)
-                bargain_count = self.context_manager.get_bargain_count_by_chat(chat_id)
-                logger.info(f"用户 {send_user_name} 对商品 {item_id} 的议价次数: {bargain_count}")
-            
-            # 添加机器人回复到上下文
-            self.context_manager.add_message_by_chat(chat_id, self.myid, item_id, "assistant", bot_reply)
-            
-            logger.info(f"机器人回复: {bot_reply}")
             
             # 模拟人工输入延迟
             if self.simulate_human_typing:
@@ -545,7 +556,13 @@ class XianyuLive:
                 logger.info(f"模拟人工输入，延迟发送 {total_delay:.2f} 秒...")
                 await asyncio.sleep(total_delay)
                 
+            if not self.automation_enabled or self.is_manual_mode(chat_id) or not self.context_manager.get_item_settings(item_id)["auto_reply"]:
+                return
             await self.send_msg(websocket, chat_id, send_user_id, bot_reply)
+            self.context_manager.add_message_by_chat(chat_id, self.myid, item_id, "assistant", bot_reply)
+            if bot.last_intent == "price":
+                self.context_manager.increment_bargain_count_by_chat(chat_id)
+            logger.info(f"机器人回复: {bot_reply}")
             
         except Exception as e:
             logger.error(f"处理消息时发生错误: {str(e)}")
@@ -624,7 +641,13 @@ class XianyuLive:
                     "Accept-Language": "zh-CN,zh;q=0.9",
                 }
 
-                async with websockets.connect(self.base_url, extra_headers=headers) as websocket:
+                connection_options = {}
+                if self.proxy_url:
+                    from python_socks.async_.asyncio import Proxy
+                    proxy = Proxy.from_url(self.proxy_url.replace("socks5h://", "socks5://", 1))
+                    destination = urlsplit(self.base_url)
+                    connection_options["sock"] = await proxy.connect(dest_host=destination.hostname, dest_port=destination.port or 443, timeout=15)
+                async with websockets.connect(self.base_url, extra_headers=headers, **connection_options) as websocket:
                     self.ws = websocket
                     await self.init(websocket)
                     
@@ -682,6 +705,7 @@ class XianyuLive:
                 logger.error(f"连接发生错误: {e}")
                 
             finally:
+                self.ws = None
                 # 清理任务
                 if self.heartbeat_task:
                     self.heartbeat_task.cancel()
@@ -722,6 +746,18 @@ def check_and_complete_env():
         
         # 如果变量未设置，或者值等于占位符
         if not curr_val or curr_val == placeholder:
+            if key == "COOKIES_STR" and sys.stdin.isatty():
+                try:
+                    from browser_login import login_with_browser
+
+                    val = login_with_browser()
+                    os.environ[key] = val
+                    set_key(env_path, key, val)
+                    updated = True
+                    logger.success("扫码登录成功，已保存闲鱼登录凭证")
+                    continue
+                except Exception as e:
+                    logger.warning(f"自动扫码登录未完成，可手动输入 Cookie: {e}")
             logger.warning(f"配置项 [{key}] 未设置或为默认值，请输入")
             while True:
                 val = input(f"请输入 {key}: ").strip()
@@ -749,9 +785,13 @@ def check_and_complete_env():
 
 
 if __name__ == '__main__':
+    if os.getenv("XIANYU_WORKER") != "1":
+        from control_plane import serve
+        serve()
+        sys.exit(0)
     # 加载环境变量
     if os.path.exists(".env"):
-        load_dotenv()
+        load_dotenv(".env", override=True)
         logger.info("已加载 .env 配置")
     
     if os.path.exists(".env.example"):
@@ -773,6 +813,7 @@ if __name__ == '__main__':
     
     cookies_str = os.getenv("COOKIES_STR")
     bot = XianyuReplyBot()
-    xianyuLive = XianyuLive(cookies_str)
+    xianyuLive = XianyuLive(cookies_str, bot)
     # 常驻进程
-    asyncio.run(xianyuLive.main())
+    from admin_server import run_with_admin
+    asyncio.run(run_with_admin(xianyuLive))

@@ -137,11 +137,32 @@ class XianyuReplyBot:
                     pass
         return 0
 
+    def generate_reply_without_item(self, user_msg: str, context: List[Dict]) -> str:
+        """Continue responding when product details are temporarily unavailable."""
+        self.last_intent = "fallback"
+        normalized = re.sub(r"[^\w\u4e00-\u9fa5]", "", user_msg).lower()
+        greetings = {"你好", "您好", "在吗", "在不", "在不在", "在么", "在", "哈喽", "hi", "hello", "可以吗", "行吗"}
+        if not normalized or normalized in greetings:
+            return "在的，您具体想了解哪方面呢？"
+
+        try:
+            intent = self.router.detect(user_msg, "商品详情暂不可用", self.format_history(context)).strip().lower()
+        except Exception as error:
+            logger.warning(f"降级意图识别失败：{type(error).__name__}")
+            intent = "default"
+        if intent == "no_reply":
+            self.last_intent = "no_reply"
+            return "-"
+        if intent in {"price", "tech"}:
+            return "我先确认一下商品详情，您稍等哈。"
+        return "在的，您具体想了解哪方面呢？"
+
     def reload_prompts(self):
         """重新加载所有提示词"""
         logger.info("正在重新加载提示词...")
         self._init_system_prompts()
         self._init_agents()
+        self.router = IntentRouter(self.agents['classify'])
         logger.info("提示词重新加载完成")
 
 
@@ -219,14 +240,23 @@ class BaseAgent:
             {"role": "user", "content": user_msg}
         ]
 
-    def _call_llm(self, messages: List[Dict], temperature: float = 0.4) -> str:
+    def _call_llm(self, messages: List[Dict], temperature: float = 0.4, enable_search: bool = False) -> str:
         """调用大模型"""
+        extra_body = {}
+        if self.client.base_url.host == "api.deepseek.com":
+            extra_body["thinking"] = {"type": "disabled"}
+            if enable_search:
+                extra_body["tools"] = [{"type": "deepseek_web_search"}]
+        elif enable_search:
+            extra_body["enable_search"] = True
+
         response = self.client.chat.completions.create(
             model=os.getenv("MODEL_NAME", "qwen-max"),
             messages=messages,
             temperature=temperature,
             max_tokens=500,
-            top_p=0.8
+            top_p=0.8,
+            extra_body=extra_body or None
         )
         return response.choices[0].message.content
 
@@ -240,14 +270,7 @@ class PriceAgent(BaseAgent):
         messages = self._build_messages(user_msg, item_desc, context)
         messages[0]['content'] += f"\n▲当前议价轮次：{bargain_count}"
 
-        response = self.client.chat.completions.create(
-            model=os.getenv("MODEL_NAME", "qwen-max"),
-            messages=messages,
-            temperature=dynamic_temp,
-            max_tokens=500,
-            top_p=0.8
-        )
-        return self.safety_filter(response.choices[0].message.content)
+        return self.safety_filter(self._call_llm(messages, temperature=dynamic_temp))
 
     def _calc_temperature(self, bargain_count: int) -> float:
         """动态温度策略"""
@@ -261,18 +284,7 @@ class TechAgent(BaseAgent):
         messages = self._build_messages(user_msg, item_desc, context)
         # messages[0]['content'] += "\n▲知识库：\n" + self._fetch_tech_specs()
 
-        response = self.client.chat.completions.create(
-            model=os.getenv("MODEL_NAME", "qwen-max"),
-            messages=messages,
-            temperature=0.4,
-            max_tokens=500,
-            top_p=0.8,
-            extra_body={
-                "enable_search": True,
-            }
-        )
-
-        return self.safety_filter(response.choices[0].message.content)
+        return self.safety_filter(self._call_llm(messages, enable_search=True))
 
 
     # def _fetch_tech_specs(self) -> str:
